@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>衛星予約システム</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/satellite.js/4.0.0/satellite.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <style>
+        body { font-family: sans-serif; text-align: center; padding: 15px; background: #f0f2f5; color: #1c1e21; }
+        .card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 450px; margin: 0 auto; }
+        .loc-info { font-size: 0.85em; color: #606770; margin-bottom: 15px; background: #e7f3ff; padding: 8px; border-radius: 6px; }
+        input, select, button { width: 100%; padding: 12px; font-size: 16px; margin: 8px 0; border-radius: 8px; border: 1px solid #ddd; box-sizing: border-box; }
+        button { background: #1877f2; color: white; border: none; font-weight: bold; cursor: pointer; }
+        button:active { background: #145dbf; }
+        .pass-item { background: #fff; border-left: 5px solid #42b72a; padding: 12px; margin: 10px 0; border-radius: 4px; text-align: left; box-shadow: 0 2px 4px rgba(0,0,0,0.05); cursor: pointer; }
+        #qr-area { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: white; display: none; flex-direction: column; align-items: center; justify-content: center; z-index: 100; }
+        #status { color: #d92121; font-weight: bold; margin: 10px 0; }
+    </style>
+</head>
+<body>
+
+<div class="card">
+    <h2>📡 衛星予約ツール</h2>
+    <div id="loc-display" class="loc-info">位置情報を取得中...</div>
+    
+    <select id="sat-select">
+        <option value="25544">ISS (宇宙ステーション)</option>
+        <option value="28654">NOAA 18</option>
+        <option value="33591">NOAA 19</option>
+        <option value="42759">CAS-4A</option>
+        <option value="42761">CAS-4B</option>
+    </select>
+    <input type="number" id="custom-id" placeholder="またはNORAD IDを入力 (例: 25544)">
+    
+    <button onclick="startCalculation()">通過リストを計算</button>
+    <div id="status"></div>
+    <div id="pass-list"></div>
+</div>
+
+<div id="qr-area">
+    <h3>予約QRコード</h3>
+    <div id="qr-code"></div>
+    <p id="qr-summary" style="padding: 20px; font-size: 0.9em;"></p>
+    <button style="width: 80%; background: #606770;" onclick="closeQR()">閉じる</button>
+</div>
+
+<script>
+    let userLat = 35.47, userLon = 136.63, userAlt = 0.05;
+
+    window.onload = () => {
+        if (navigator.geolocation) {
+            navigator.geolocation.getCurrentPosition(pos => {
+                userLat = pos.coords.latitude; userLon = pos.coords.longitude;
+                document.getElementById('loc-display').innerText = `現在地: 北緯${userLat.toFixed(2)} / 東経${userLon.toFixed(2)}`;
+            }, () => { document.getElementById('loc-display').innerText = "現在地: 岐阜県大野町 (デフォルト)"; });
+        }
+    };
+
+    async function startCalculation() {
+        const customId = document.getElementById('custom-id').value;
+        const satId = customId || document.getElementById('sat-select').value;
+        const status = document.getElementById('status');
+        const passList = document.getElementById('pass-list');
+        
+        status.innerText = "TLE取得中...";
+        passList.innerHTML = "";
+
+        // 最も安定しているプロキシを使用
+        const url = `https://corsproxy.io/?${encodeURIComponent('https://celestrak.org/NORAD/elements/gp.php?CATNR=' + satId + '&FORMAT=tle')}`;
+        
+        try {
+            const response = await fetch(url);
+            const text = await response.text();
+            const tle = text.trim().split('\n');
+            if (tle.length < 3) throw new Error();
+            
+            status.innerText = "計算中...";
+            findPasses(tle);
+            status.innerText = "";
+        } catch (e) { status.innerText = "通信エラー: IDを確認するか後で試してください"; }
+    }
+
+    function findPasses(tle) {
+        const satrec = satellite.twoline2satrec(tle[1], tle[2]);
+        const passList = document.getElementById('pass-list');
+        const now = new Date();
+        let isVisible = false, startInfo = null;
+
+        for (let i = 0; i < 2880; i++) {
+            const time = new Date(now.getTime() + i * 60000);
+            const p = satellite.propagate(satrec, time);
+            const gmst = satellite.gstime(time);
+            const look = satellite.ecfToLookAngles(satellite.geodeticToEcf({latitude: satellite.degreesToRadians(userLat), longitude: satellite.degreesToRadians(userLon), height: userAlt}), satellite.eciToEcf(p.position, gmst));
+            const el = satellite.radiansToDegrees(look.elevation);
+
+            if (el > 15 && !isVisible) {
+                isVisible = true; startInfo = { time: new Date(time), maxEl: el };
+            } else if (el < 15 && isVisible) {
+                isVisible = false; renderPass(startInfo, new Date(time), tle);
+            } else if (isVisible && el > startInfo.maxEl) { startInfo.maxEl = el; }
+        }
+    }
+
+    function renderPass(start, end, tle) {
+        const dur = Math.round((end - start.time) / 1000);
+        const div = document.createElement('div');
+        div.className = 'pass-item';
+        div.innerHTML = `⏰ <b>${start.time.toLocaleString()}</b><br>仰角: ${Math.round(start.maxEl)}° / 受信: ${Math.round(dur/60)}分`;
+        div.onclick = () => showQR(start.time, dur, tle);
+        document.getElementById('pass-list').appendChild(div);
+    }
+
+    function showQR(start, dur, tle) {
+        document.getElementById('qr-area').style.display = 'flex';
+        document.getElementById('qr-code').innerHTML = "";
+        const timeStr = start.getFullYear() + ("0"+(start.getMonth()+1)).slice(-2) + ("0"+start.getDate()).slice(-2) + ("0"+start.getHours()).slice(-2) + ("0"+start.getMinutes()).slice(-2);
+        // ID:名前,T:日時,D:秒数,TLE:L1#L2
+        const data = `ID:${tle[0].trim()},T:${timeStr},D:${dur},TLE:${tle[1].trim()}#${tle[2].trim()}`;
+        new QRCode(document.getElementById('qr-code'), { text: data, width: 220, height: 220 });
+        document.getElementById('qr-summary').innerText = `${tle[0].trim()}\n${start.toLocaleString()} から開始`;
+    }
+
+    function closeQR() { document.getElementById('qr-area').style.display = 'none'; }
+</script>
+</body>
+</html>
